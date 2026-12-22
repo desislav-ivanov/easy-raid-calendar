@@ -1,7 +1,9 @@
 ---@class ERC
-ERC = LibStub("AceAddon-3.0"):NewAddon("ERC", "AceConsole-3.0", "AceEvent-3.0", "AceHook-3.0")
+ERC = LibStub("AceAddon-3.0"):NewAddon("ERC", "AceConsole-3.0", "AceEvent-3.0")
 
 ERC.BUTTON_HEIGHT = 25
+
+local MAX_INVITES = 100
 
 local backdrop = {
     -- path to the background texture
@@ -23,37 +25,51 @@ local backdrop = {
     }
 }
 
-local defaults = {
-    profile = {}
-}
+ERC.inviteList = {}
+ERC.removeList = {}
+ERC.workingList = {} -- array of button content
+ERC.workingHeadersOpen = {} -- open headers, keyed by rank index
+
+-- Invite data is secret in instances, encounters and PvP matches; comparing it raises an error.
+local function IsRestricted()
+    return C_ChatInfo.InChatMessagingLockdown()
+end
+
+-- The calendar strips the realm from same-realm names only, so match the short and the full name.
+local function FindInvite(name)
+    local shortname = Ambiguate(name, "guild")
+    for invidx = 1, C_Calendar.GetNumInvites() do
+        local info = C_Calendar.EventGetInvite(invidx)
+        if info and info.name and not info.inviteIsMine and (info.name == shortname or info.name == name) then
+            return invidx
+        end
+    end
+end
 
 function ERC:OnInitialize()
-    ERC:DPrint("OnInitialize()")
-    ERC:RegisterChatCommand("erc", "ChatCommand")
+    self:RegisterChatCommand("erc", "ChatCommand")
 end
 
---CALENDAR_CLOSE_EVENT
 function ERC:OnEnable()
-    ERC:DPrint("OnEnable()")
-    self.dummy = CreateFrame("Frame")
-    self.dummy:SetScript("OnEvent", self.OnEvent)
+    if not self.db then
+        self:SetupOptions()
+    end
 
-    self.dummy:RegisterEvent("ADDON_LOADED")
+    self:RegisterMessage("ERC_INVITE", self.InviteHandler)
+    self:RegisterMessage("ERC_UNINVITE", self.UninviteHandler)
 
-    ERC:RegisterMessage("ERC_INVITE", self.InviteHandler)
-    ERC:RegisterMessage("ERC_UNINVITE", self.UninviteHandler)
+    if C_AddOns.IsAddOnLoaded("Blizzard_Calendar") then
+        self:SetupCalendar()
+    else
+        self:RegisterEvent("ADDON_LOADED")
+    end
 end
 
+-- AceEvent unregisters the events and messages
 function ERC:OnDisable()
-    ERC:DPrint("OnDisable()")
-
-    self.frame:UnregisterEvent("CALENDAR_ACTION_PENDING")
-    self.frame:UnregisterEvent("CALENDAR_UPDATE_INVITE_LIST")
-    self.frame:UnregisterEvent("GUILD_ROSTER_UPDATE")
-    self.frame:UnregisterEvent("CALENDAR_UPDATE_ERROR")
-
-    ERC:UnregisterMessage("ERC_INVITE")
-    ERC:UnregisterMessage("ERC_UNINVITE")
+    if self.frame then
+        self.frame:Hide()
+    end
 end
 
 function ERC:DPrint(...)
@@ -63,18 +79,44 @@ function ERC:DPrint(...)
 end
 
 function ERC:ChatCommand(input)
-    if not input or input:trim() == "" then
-        ERC:DPrint("Empty command")
-    end
-    if input:trim() == "debug on" then
-        ERC:DPrint(input)
+    local command = input:trim()
+    if command == "debug on" then
         self.debug = true
-    end
-    if input:trim() == "debug off" then
+        self:Print("debug on")
+    elseif command == "debug off" then
         self.debug = false
-        ERC:DPrint(input)
+        self:Print("debug off")
+    else
+        self:Print("/erc debug on | off")
     end
+end
 
+function ERC:SetupOptions()
+    -- the level cap differs for each client (retail, Forever)
+    local maxLevel = GetMaxPlayerLevel()
+    self.db = LibStub("AceDB-3.0"):New("ERCDB", { profile = { fLVL = maxLevel } }, true)
+    LibStub("AceConfig-3.0"):RegisterOptionsTable("ERCOptions", {
+        name = "General",
+        type = "group",
+        args = {
+            filterLVL = {
+                name = "Filter Level",
+                desc = "Minimum level to consider for events",
+                type = "range",
+                min = 1,
+                max = maxLevel,
+                step = 1,
+                set = function(_, val)
+                    self.db.profile.fLVL = val
+                    self:UpdateWorkingList()
+                end,
+                get = function()
+                    return self.db.profile.fLVL
+                end,
+            }
+        }
+    })
+    LibStub("AceConfigDialog-3.0"):AddToBlizOptions("ERCOptions", "Easy Raid Calendar")
 end
 
 function ERC:InviteHandler(target)
@@ -87,409 +129,343 @@ function ERC:UninviteHandler(target)
     tinsert(ERC.removeList, target)
 end
 
-function ERC:FrameOnUpdate(elapsed)
-    ERC.lastTimer = ERC.lastTimer + elapsed
-    local canAdd = C_Calendar.CanAddEvent()
-    if ERC.lastTimer > 2.0 and canAdd then
-        -- One operation per tick: invite OR remove, never both.
-        -- The 2s timer plus WoW's own calendar throttle handles spacing;
-        -- no in_progress flag needed (it had a sync-event race that stuck the queue).
-        if ERC.inviteList ~= nil and tablelength(ERC.inviteList) > 0 then
-            local numInvites = C_Calendar.GetNumInvites()
-            if numInvites == 100 then
-                if not ERC.frame.statusFrame.NEWEVENT:IsShown() then
-                    ERC.frame.statusFrame.NEWEVENT:Show()
-                end
-            else
-                if ERC.frame.statusFrame.NEWEVENT:IsShown() then
-                    ERC.frame.statusFrame.NEWEVENT:Hide()
-                end
-
-                local invite = table.remove(ERC.inviteList, 1)
-                ERC:DPrint("FrameOnUpdate() CalendarEventInvite(" .. invite .. ")")
-                local isinvited = false
-                for invidx = 1, numInvites do
-                    local invite_info = C_Calendar.EventGetInvite(invidx)
-                    if invite_info then
-                        if (Ambiguate(invite, "guild") == invite_info.name or invite == invite_info.name) and not invite_info.inviteIsMine then
-                            ERC:DPrint("FrameOnUpdate() " .. invite .. " is already invited.")
-                            isinvited = true
-                            break
-                        end
-                    end
-                end
-                if not isinvited then
-                    C_Calendar.EventInvite(invite)
-                end
-            end
-        elseif ERC.removeList ~= nil and tablelength(ERC.removeList) > 0 then
-            local rem = table.remove(ERC.removeList, 1)
-            local numInvites = C_Calendar.GetNumInvites()
-            for invidx = 1, numInvites do
-                local invite_info = C_Calendar.EventGetInvite(invidx)
-                if invite_info then
-                    if (Ambiguate(rem, "guild") == invite_info.name or rem == invite_info.name) and not invite_info.inviteIsMine then
-                        ERC:DPrint("FrameOnUpdate() CalendarEventRemoveInvite(" .. tostring(invidx) .. ") for " .. rem)
-                        C_Calendar.EventRemoveInvite(invidx)
-                        break
-                    end
-                end
-            end
-        end
-        ERC.lastTimer = 0
+function ERC:ClearQueues()
+    local pending = #self.inviteList + #self.removeList
+    if pending > 0 then
+        self:Print(string.format("The event closed: %d pending tasks cancelled.", pending))
     end
-    if tablelength(ERC.inviteList) > 0 or tablelength(ERC.removeList) > 0 then
-        if not ERC.frame.statusFrame:IsShown() then
-            ERC.frame.statusFrame:Show()
+    wipe(self.inviteList)
+    wipe(self.removeList)
+    self.needsRebuild = false
+end
+
+-- One operation per call: invite OR remove, never both.
+function ERC:ProcessQueues()
+    local full = C_Calendar.GetNumInvites() >= MAX_INVITES
+    self.frame.statusFrame.NEWEVENT:SetShown(full and #self.inviteList > 0)
+    if C_Calendar.IsActionPending() then
+        return
+    end
+
+    -- removals go first when the event is full, or the queue cannot move
+    if #self.removeList > 0 and (full or #self.inviteList == 0) then
+        local name = tremove(self.removeList, 1)
+        local invidx = FindInvite(name)
+        if invidx then
+            self:DPrint("EventRemoveInvite(" .. invidx .. ") for " .. name)
+            C_Calendar.EventRemoveInvite(invidx)
         end
-        local totaltasks = #ERC.inviteList + #ERC.removeList
-        ERC.frame.statusFrame.text:SetText(string.format("Tasks pending %d", totaltasks))
+    elseif #self.inviteList > 0 and not full and C_Calendar.CanSendInvite() then
+        local name = self.inviteList[1]
+        if FindInvite(name) then
+            self:DPrint(name .. " is already invited.")
+        elseif self.needsRebuild then
+            self:RebuildEvent()
+            return
+        else
+            self:DPrint("EventInvite(" .. name .. ")")
+            C_Calendar.EventInvite(name)
+        end
+        tremove(self.inviteList, 1)
+    end
+end
+
+function ERC:FrameOnUpdate(elapsed)
+    self.lastTimer = self.lastTimer + elapsed
+    if self.lastTimer > 2.0 then
+        self.lastTimer = 0
+        local restricted = IsRestricted()
+        if self.restricted and not restricted then
+            self:UpdateWorkingList()
+        end
+        self.restricted = restricted
+        if not restricted and not self.copying then
+            self:ProcessQueues()
+        end
+    end
+
+    local pending = #self.inviteList + #self.removeList
+    self.frame.statusFrame:SetShown(pending > 0 or self.copying ~= nil)
+    if self.copying then
+        self.frame.statusFrame.text:SetText("Creating Event PLEASE wait!")
+    elseif self.restricted then
+        self.frame.statusFrame.text:SetText(string.format("Paused in instance: %d", pending))
     else
-        if ERC.frame.statusFrame:IsShown() then
-            ERC.frame.statusFrame:Hide()
+        self.frame.statusFrame.text:SetText(string.format("Tasks pending %d", pending))
+    end
+end
+
+local function FindDayButton(time)
+    for i = 1, 42 do
+        local button = _G["CalendarDayButton" .. i]
+        if button.day == time.monthDay then
+            local monthInfo = C_Calendar.GetMonthInfo(button.monthOffset)
+            if monthInfo.month == time.month and monthInfo.year == time.year then
+                return button
+            end
         end
     end
 end
 
-function HSF_CreateButtons (self, buttonTemplate, initialOffsetX, initialOffsetY, initialPoint, initialRelative, offsetX, offsetY, point, relativePoint)
-    local scrollChild = self.scrollChild;
-    local button, buttonHeight, buttons;
+function ERC:ShowNewEvent(time)
+    C_Calendar.CloseEvent()
+    CalendarFrame_HideEventFrame()
+    local dayButton = FindDayButton(time)
+    if not dayButton then
+        C_Calendar.SetAbsMonth(time.month, time.year)
+        CalendarFrame_Update()
+        dayButton = FindDayButton(time)
+    end
+    C_Calendar.CreatePlayerEvent()
+    CalendarCreateEventFrame.mode = "create"
+    CalendarCreateEventFrame.dayButton = dayButton
+    CalendarFrame_ShowEventFrame(CalendarCreateEventFrame)
+    self.needsRebuild = false
+end
 
-    local parentName = self:GetName();
-    local buttonName = parentName and (parentName .. "_Button") or nil;
+-- Blizzard's create form starts from defaults, so write the values to the event and the form.
+local function FillNewEvent(einfo, title)
+    local time = einfo.time
+    C_Calendar.EventSetDate(time.month, time.monthDay, time.year)
+    C_Calendar.EventSetTime(time.hour, time.minute)
+    C_Calendar.EventSetTitle(title)
+    C_Calendar.EventSetDescription(einfo.description)
+    C_Calendar.EventSetType(einfo.eventType)
+    if einfo.textureIndex then
+        C_Calendar.EventSetTextureID(einfo.textureIndex)
+    end
 
-    initialPoint = initialPoint or "TOPLEFT";
-    initialRelative = initialRelative or "TOPLEFT";
-    point = point or "TOPLEFT";
-    relativePoint = relativePoint or "BOTTOMLEFT";
-    offsetX = offsetX or 0;
-    offsetY = offsetY or 0;
+    local form = CalendarCreateEventFrame
+    CalendarCreateEventTitleEdit:SetText(title ~= "" and title or CALENDAR_EVENT_NAME)
+    CalendarCreateEventTitleEdit:ClearFocus()
+    CalendarCreateEventDescriptionContainer.ScrollingEditBox:SetText(einfo.description)
+    form.selectedMinute = time.minute
+    form.selectedAM = time.hour < 12
+    form.selectedHour = CalendarFrame.militaryTime and time.hour or GameTime_ComputeStandardTime(time.hour)
+    CalendarCreateEvent_UpdateEventTime()
+    form.selectedEventType = einfo.eventType
+    form.selectedTextureIndex = einfo.textureIndex
+    CalendarCreateEventTexture_Update()
+    CalendarCreateEventAutoApproveCheck:SetChecked(einfo.isAutoApprove)
+    CalendarCreateEvent_SetAutoApprove()
+    CalendarCreateEventLockEventCheck:SetChecked(einfo.isLocked)
+    CalendarCreateEvent_SetLockEvent()
+end
 
-    if (self.buttons) then
-        buttons = self.buttons;
-        buttonHeight = buttons[1]:GetHeight();
+-- Client bug: after a removal from an unsaved event, EventInvite can add a removed player instead.
+-- A new event has correct invites, so open one and invite the remaining players again.
+function ERC:RebuildEvent()
+    local einfo = C_Calendar.GetEventInfo()
+    if not einfo then
+        return
+    end
+    local names = {}
+    for invidx = 1, C_Calendar.GetNumInvites() do
+        local info = C_Calendar.EventGetInvite(invidx)
+        if info and not info.inviteIsMine then
+            if not info.name then
+                return -- names still load; the next tick tries again
+            end
+            tinsert(names, info.name)
+        end
+    end
+    for i, name in ipairs(names) do
+        tinsert(self.inviteList, i, name)
+    end
+
+    self.copying = einfo -- keeps the queue while the frame hides
+    self:ShowNewEvent(einfo.time)
+    FillNewEvent(einfo, einfo.title)
+    self.copying = nil
+    self:Print("Event rebuilt after a removal. Wait for the pending tasks before you press Create.")
+end
+
+-- self.copying holds the source event; another value in a timer means that the copy was cancelled
+function ERC:OpenCopy(einfo)
+    if self.copying ~= einfo then
+        return
+    end
+    if not CalendarFrame:IsShown() then
+        self.copying = nil
+        self:ClearQueues()
+        return
+    end
+
+    self:ShowNewEvent(einfo.time)
+    C_Timer.After(3, function()
+        if self.copying ~= einfo then
+            return
+        end
+        self.copying = nil
+        if CalendarCreateEventFrame:IsShown() then
+            FillNewEvent(einfo, einfo.title .. "+")
+        else
+            self:ClearQueues()
+        end
+    end)
+end
+
+function ERC:CopyEvent()
+    local einfo = C_Calendar.GetEventInfo()
+    if self.copying or not einfo then
+        return
+    end
+    self.copying = einfo
+
+    local info = C_Calendar.GetEventIndex()
+    if info and info.eventIndex ~= 0 then
+        C_Calendar.UpdateEvent()
+        self:OpenCopy(einfo)
     else
-        button = CreateFrame("BUTTON", buttonName and (buttonName .. "1_") or nil, scrollChild, buttonTemplate);
-        buttonHeight = button:GetHeight();
-        button:SetPoint(initialPoint, scrollChild, initialRelative, initialOffsetX, initialOffsetY);
-        buttons = {}
-        tinsert(buttons, button);
+        C_Calendar.AddEvent()
+        C_Timer.After(4, function()
+            self:OpenCopy(einfo)
+        end)
+    end
+end
+
+function ERC:SetupCalendar()
+    if self.frame then
+        self.frame:Show()
+    else
+        self.lastTimer = 0
+        self:BuildUI()
+        -- a hook also sees removals from Blizzard's own menu
+        hooksecurefunc(C_Calendar, "EventRemoveInvite", function()
+            if CalendarCreateEventFrame.mode == "create" and C_Calendar.EventGetCalendarType() == "PLAYER" then
+                self.needsRebuild = true
+            end
+        end)
     end
 
-    self.buttonHeight = math.ceil(buttonHeight) - offsetY;
-
-    local numButtons = math.ceil(self:GetHeight() / buttonHeight) + 1;
-
-    for i = #buttons + 1, numButtons do
-        button = CreateFrame("BUTTON", buttonName and (buttonName .. i .. "_") or nil, scrollChild, buttonTemplate);
-        button:SetPoint(point, buttons[i - 1], relativePoint, offsetX, offsetY);
-        tinsert(buttons, button);
-    end
-
-    scrollChild:SetWidth(self:GetWidth())
-    scrollChild:SetHeight(numButtons * buttonHeight);
-    self:SetVerticalScroll(0);
-    self:UpdateScrollChildRect();
-
-    self.buttons = buttons;
-    local scrollBar = self.scrollBar;
-    scrollBar:SetMinMaxValues(0, numButtons * buttonHeight)
-    scrollBar.buttonHeight = buttonHeight;
-    scrollBar:SetValueStep(buttonHeight);
-    scrollBar:SetStepsPerPage(numButtons - 2); -- one additional button was added above. Need to remove that, and one more to make the current bottom the new top (and vice versa)
-    scrollBar:SetValue(0);
-
+    self:RegisterEvent("CALENDAR_ACTION_PENDING", "UpdateWorkingList")
+    self:RegisterEvent("CALENDAR_UPDATE_INVITE_LIST", "UpdateWorkingList")
+    self:RegisterEvent("CALENDAR_UPDATE_ERROR", "UpdateWorkingList")
+    self:RegisterEvent("CALENDAR_OPEN_EVENT")
+    self:RegisterEvent("GUILD_ROSTER_UPDATE")
+    self:UpdateWorkingList()
 end
 
 function ERC:BuildUI()
-    ERC:DPrint("Building")
-    self.frame:SetPoint("TOPLEFT", CalendarCreateEventFrame, "TOPRIGHT", 20, 0)
-    self.frame:SetPoint("BOTTOMRIGHT", CalendarCreateEventFrame, "BOTTOMRIGHT", 400, 0)
+    local frame = CreateFrame("Frame", "ERCMainFrame", CalendarCreateEventFrame, BackdropTemplateMixin and "BackdropTemplate")
+    self.frame = frame
+    frame:SetBackdrop(backdrop)
+    frame:SetBackdropColor(0, 0, 0, 0.95)
+    frame:SetPoint("TOPLEFT", CalendarCreateEventFrame, "TOPRIGHT", 20, 0)
+    frame:SetPoint("BOTTOMRIGHT", CalendarCreateEventFrame, "BOTTOMRIGHT", 400, 0)
 
     -- scrollframe is the mousewheel'able area where buttons will be drawn
-    self.frame.scrollFrame = CreateFrame("ScrollFrame", "ERCMainFrameScrollFrame", self.frame, "HybridScrollFrameTemplate")
-    self.frame.scrollFrame:SetPoint("TOPLEFT", 12, -8)
-    self.frame.scrollFrame:SetPoint("BOTTOMRIGHT", -30, 8)
-    self.frame.scrollFrame.stepSize = ERC.BUTTON_HEIGHT -- jump by 4 buttons on mousewheel
-    self.frame.scrollFrame.update = Update
-    self.frame.scrollBar = CreateFrame("Slider", "ERCMainFrameScrollFrameScrollBar", self.frame.scrollFrame, "HybridScrollBarTemplate")
-    HSF_CreateButtons(self.frame.scrollFrame, "ERCMainFrameTemplate", 0, 0, "TOPLEFT", "TOPLEFT", 0, 0, "TOP", "BOTTOM")
+    frame.scrollFrame = CreateFrame("ScrollFrame", "ERCMainFrameScrollFrame", frame, "HybridScrollFrameTemplate")
+    frame.scrollFrame:SetPoint("TOPLEFT", 12, -8)
+    frame.scrollFrame:SetPoint("BOTTOMRIGHT", -30, 8)
+    frame.scrollFrame.stepSize = ERC.BUTTON_HEIGHT
+    frame.scrollFrame.update = function() self:UpdateButtons() end
+    frame.scrollBar = CreateFrame("Slider", "ERCMainFrameScrollFrameScrollBar", frame.scrollFrame, "HybridScrollBarTemplate")
+    HybridScrollFrame_CreateButtons(frame.scrollFrame, "ERCMainFrameTemplate", 0, 0, "TOPLEFT", "TOPLEFT", 0, 0, "TOP", "BOTTOM")
 
-
-    -- scrollbar is just to the right of the scrollframe
-
-    --self.frame.scrollBar:SetPoint("TOPLEFT",0,-8)
-    --self.frame.scrollBar:SetPoint("BOTTOMRIGHT",-30,8)
-
-    self.frame.statusFrame = CreateFrame("Frame", "ERCMainFrameStatus", self.frame, "TooltipBorderedFrameTemplate")
-    self.frame.statusFrame:SetPoint("TOPLEFT", ERCMainFrame, "BOTTOMLEFT", 0, 0)
-    self.frame.statusFrame:SetPoint("BOTTOMRIGHT", ERCMainFrame, "BOTTOMRIGHT", 0, -35)
-    self.frame.statusFrame.text = self.frame.statusFrame:CreateFontString(nil, "BACKGROUND", "GameFontNormal")
-    self.frame.statusFrame.text:SetAllPoints()
-    self.frame.statusFrame.text:SetPoint("CENTER", 0, 0)
-    self.frame.statusFrame.STOPBUTTON = CreateFrame("Button", "ERCMainFrameStatusSTOP", self.frame.statusFrame, "UIPanelButtonTemplate")
-    self.frame.statusFrame.STOPBUTTON:SetPoint("LEFT", self.frame.statusFrame, "RIGHT", -105, 0)
-    self.frame.statusFrame.STOPBUTTON:SetPoint("RIGHT", self.frame.statusFrame, "RIGHT", -15, 0)
-    self.frame.statusFrame.STOPBUTTON:SetText("Cancel Tasks")
-    self.frame.statusFrame.STOPBUTTON:Show()
-    self.frame.statusFrame.STOPBUTTON:SetScript("OnClick", function()
+    local status = CreateFrame("Frame", "ERCMainFrameStatus", frame, "TooltipBorderedFrameTemplate")
+    frame.statusFrame = status
+    status:SetPoint("TOPLEFT", frame, "BOTTOMLEFT", 0, 0)
+    status:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, -35)
+    status.text = status:CreateFontString(nil, "BACKGROUND", "GameFontNormal")
+    status.text:SetAllPoints()
+    status.text:SetPoint("CENTER", 0, 0)
+    status.STOPBUTTON = CreateFrame("Button", "ERCMainFrameStatusSTOP", status, "UIPanelButtonTemplate")
+    status.STOPBUTTON:SetPoint("LEFT", status, "RIGHT", -105, 0)
+    status.STOPBUTTON:SetPoint("RIGHT", status, "RIGHT", -15, 0)
+    status.STOPBUTTON:SetText("Cancel Tasks")
+    status.STOPBUTTON:SetScript("OnClick", function()
         wipe(self.inviteList)
         wipe(self.removeList)
     end)
-    self.frame.statusFrame.NEWEVENT = CreateFrame("Button", "ERCMainFrameStatusNEWEVENT", self.frame.statusFrame, "UIPanelButtonTemplate")
-    self.frame.statusFrame.NEWEVENT:SetPoint("LEFT", self.frame.statusFrame, "LEFT", 15, 0)
-    self.frame.statusFrame.NEWEVENT:SetPoint("RIGHT", self.frame.statusFrame, "LEFT", 105, 0)
-    self.frame.statusFrame.NEWEVENT:SetText("New Event")
-    self.frame.statusFrame.NEWEVENT:Hide()
-    self.frame.statusFrame.NEWEVENT:SetScript("OnClick", function()
-        local einfo = C_Calendar.GetEventInfo()
-        local info = C_Calendar.GetEventIndex()
-        ERC.newevent = { title = einfo.title .. "+", description = einfo.description, eventType = einfo.eventType, textureIndex = einfo.textureIndex, hour = einfo.time.hour, minute = einfo.time.minute, month = einfo.time.month, day = einfo.time.monthDay, year = einfo.time.year }
-        if info.eventIndex == 0 then
-            C_Calendar.AddEvent()
-            C_Timer.After(4, function()
-                ERC:DPrint("Creating New Event:")
-                ERC:DPrint("Title: " .. ERC.newevent.title)
-                ERC:DPrint("Description: " .. ERC.newevent.description)
-                ERC:DPrint("eventType: " .. ERC.newevent.eventType)
-                ERC:DPrint("textureIndex: " .. ERC.newevent.textureIndex)
-                ERC:DPrint("calendarType: " .. einfo.calendarType)
-                ERC:DPrint("weekday: " .. einfo.time.weekday)
-                ERC:DPrint("month: " .. ERC.newevent.month)
-                ERC:DPrint("day: " .. ERC.newevent.day)
-                ERC:DPrint("year: " .. ERC.newevent.year)
-                ERC:DPrint("hour: " .. ERC.newevent.hour)
-                ERC:DPrint("minute: " .. ERC.newevent.minute)
+    status.NEWEVENT = CreateFrame("Button", "ERCMainFrameStatusNEWEVENT", status, "UIPanelButtonTemplate")
+    status.NEWEVENT:SetPoint("LEFT", status, "LEFT", 15, 0)
+    status.NEWEVENT:SetPoint("RIGHT", status, "LEFT", 105, 0)
+    status.NEWEVENT:SetText("New Event")
+    status.NEWEVENT:Hide()
+    status.NEWEVENT:SetScript("OnClick", function() self:CopyEvent() end)
+    status:Hide()
 
-                ERC.frame.statusFrame.text:SetText("Creating Event PLEASE wait!")
-                C_Calendar.CloseEvent();
-                CalendarFrame_HideEventFrame();
-                C_Calendar.CreatePlayerEvent();
-                CalendarCreateEventFrame.mode = "create";
-                CalendarCreateEventFrame.dayButton = _G["CalendarDayButton" .. ERC.newevent.day]
-                CalendarFrame_ShowEventFrame(CalendarCreateEventFrame);
-                C_Timer.After(3, function()
-                    C_Calendar.EventSetDate(ERC.newevent.month, ERC.newevent.day, ERC.newevent.year)
-                    C_Calendar.EventSetTime(ERC.newevent.hour, ERC.newevent.minute)
-                    C_Calendar.EventSetTitle(ERC.newevent.title)
-                    C_Calendar.EventSetDescription(ERC.newevent.description)
-                    C_Calendar.EventSetType(ERC.newevent.eventType)
-                    if einfo.eventType == 1 or einfo.eventType == 2 then
-                        C_Calendar.EventSetTextureID(ERC.newevent.textureIndex)
-                    end
-                    ERC.newevent = {}
-                end)
-            end)
-        else
-            ERC:DPrint("Creating New Event:")
-            ERC:DPrint("Title: " .. ERC.newevent.title)
-            ERC:DPrint("Description: " .. ERC.newevent.description)
-            ERC:DPrint("eventType: " .. ERC.newevent.eventType)
-            ERC:DPrint("textureIndex: " .. ERC.newevent.textureIndex)
-            ERC:DPrint("calendarType: " .. einfo.calendarType)
-            ERC:DPrint("weekday: " .. einfo.time.weekday)
-            ERC:DPrint("month: " .. ERC.newevent.month)
-            ERC:DPrint("day: " .. ERC.newevent.day)
-            ERC:DPrint("year: " .. ERC.newevent.year)
-            ERC:DPrint("hour: " .. ERC.newevent.hour)
-            ERC:DPrint("minute: " .. ERC.newevent.minute)
-
-            C_Calendar.UpdateEvent()
-
-            ERC.frame.statusFrame.text:SetText("Creating Event PLEASE wait!")
-            C_Calendar.CloseEvent();
-            CalendarFrame_HideEventFrame();
-            C_Calendar.CreatePlayerEvent();
-            CalendarCreateEventFrame.mode = "create";
-            CalendarCreateEventFrame.dayButton = _G["CalendarDayButton" .. ERC.newevent.day]
-            CalendarFrame_ShowEventFrame(CalendarCreateEventFrame);
-            C_Timer.After(3, function()
-                C_Calendar.EventSetDate(ERC.newevent.month, ERC.newevent.day, ERC.newevent.year)
-                C_Calendar.EventSetTime(ERC.newevent.hour, ERC.newevent.minute)
-                C_Calendar.EventSetTitle(ERC.newevent.title)
-                C_Calendar.EventSetDescription(ERC.newevent.description)
-                C_Calendar.EventSetType(ERC.newevent.eventType)
-                if einfo.eventType == 1 or einfo.eventType == 2 then
-                    C_Calendar.EventSetTextureID(ERC.newevent.textureIndex)
-                end
-                ERC.newevent = {}
-            end)
+    frame:SetScript("OnUpdate", function(_, elapsed) self:FrameOnUpdate(elapsed) end)
+    frame:SetScript("OnShow", function()
+        C_GuildInfo.GuildRoster()
+        self:UpdateWorkingList()
+    end)
+    frame:SetScript("OnHide", function()
+        -- Alt-Z hides the frame too, but then the event stays open
+        local eventOpen = CalendarFrame:IsShown() and CalendarCreateEventFrame:IsShown()
+        if not eventOpen and not self.copying then
+            self:ClearQueues()
         end
     end)
-    self.frame.statusFrame:Hide()
-    -- collapsable bits
-    self.workingList = {} -- array of button content
-    self.workingHeadersOpen = {} -- table indexed by header name of heads open
-
-    self:UpdateWorkingList() -- update display
 end
 
-function ERC:OnEvent(event, ...)
-    if event == "ADDON_LOADED" then
-        local arg1 = ...
-        if arg1 == "Blizzard_Calendar" then
-            ERC.frame = CreateFrame("Frame", "ERCMainFrame", CalendarCreateEventFrame, BackdropTemplateMixin and "BackdropTemplate")
-            ERC.frame:SetBackdrop(backdrop)
-            ERC.frame:SetBackdropColor(0, 0, 0, 0.95)
-            ERC.lastTimer = 0
-            ERC.eventcreator = false
-            ERC.inviteList = {}
-            ERC.removeList = {}
-            ERC.debug = false
-            -- the level cap differs for each client (retail, Forever)
-            defaults.profile.fLVL = GetMaxPlayerLevel()
-            defaults.profile.mLVL = defaults.profile.fLVL
-            ERC.db = LibStub("AceDB-3.0"):New("ERCDB", defaults, true)
-            ERC.options = {
-                name = "General",
-                type = "group",
-                args = {
-                    filterLVL = {
-                        name = "Filter Level",
-                        desc = "Minimum Level to conisider for events",
-                        type = "range",
-                        min = 1,
-                        max = defaults.profile.mLVL,
-                        step = 1,
-                        set = function(info, val)
-                            ERC.db.profile.fLVL = val
-                        end,
-                        get = function(info)
-                            return ERC.db.profile.fLVL
-                        end,
-                    }
-                }
-            }
-            LibStub("AceConfig-3.0"):RegisterOptionsTable("ERCOptions", ERC.options);
-            ERC.optionsFrame = LibStub("AceConfigDialog-3.0"):AddToBlizOptions("ERCOptions", "Easy Raid Calendar");
-
-            ERC:BuildUI()
-
-            ERC.frame:SetScript("OnEvent", ERC.OnEvent)
-            ERC.frame:SetScript("OnUpdate", ERC.FrameOnUpdate)
-
-            ERC.frame:RegisterEvent("CALENDAR_ACTION_PENDING")
-            ERC.frame:RegisterEvent("CALENDAR_UPDATE_INVITE_LIST")
-            ERC.frame:RegisterEvent("GUILD_ROSTER_UPDATE")
-            ERC.frame:RegisterEvent("CALENDAR_UPDATE_ERROR")
-        end
-    end
-    if event == "CALENDAR_ACTION_PENDING" then
-        local arg1 = ...
-        if arg1 == false then
-            ERC:DPrint("OnEvent() CALENDAR_ACTION_PENDING .. Loaded")
-            local info = C_Calendar.GetEventIndex()
-            local e_info = C_Calendar.GetEventInfo();
-            if e_info then
-                ERC:DPrint(string.format("title: %s Type: %d", e_info.title or "[No Title]", e_info.eventType))
-            end
-            if info then
-                ERC:DPrint(string.format("%d/%d %d", info.offsetMonths, info.monthDay, info.eventIndex))
-            end
-        else
-            ERC:DPrint("OnEvent() CALENDAR_ACTION_PENDING .. Loading...")
-        end
-        ERC:UpdateWorkingList()
-    end
-    if event == "GUILD_ROSTER_UPDATE" then
-        local arg1 = ...
-        if arg1 == true then
-            ERC:DPrint("OnEvent() GUILD_ROSTER_UPDATE (CHANGE)")
-            ERC:UpdateWorkingList()
-        else
-            ERC:DPrint("OnEvent() GUILD_ROSTER_UPDATE (On/Off)")
-        end
-    end
-    if event == "CALENDAR_UPDATE_INVITE_LIST" then
-        ERC:DPrint("OnEvent() CALENDAR_UPDATE_INVITE_LIST")
-        ERC:UpdateWorkingList()
-    end
-    if event == "CALENDAR_UPDATE_ERROR" then
-        ERC:DPrint("OnEvent() CALENDAR_UPDATE_ERROR")
-        ERC:UpdateWorkingList()
+function ERC:ADDON_LOADED(_, name)
+    if name == "Blizzard_Calendar" then
+        self:UnregisterEvent("ADDON_LOADED")
+        self:SetupCalendar()
     end
 end
 
-function tablelength(T)
-    local count = 0
-    for _ in pairs(T) do
-        count = count + 1
+-- One open event can replace another without a hide of the frame.
+function ERC:CALENDAR_OPEN_EVENT()
+    self.copying = nil
+    self:ClearQueues()
+end
+
+function ERC:GUILD_ROSTER_UPDATE(_, canRequestRosterUpdate)
+    if canRequestRosterUpdate then
+        C_GuildInfo.GuildRoster()
     end
-    return count
+    self:UpdateWorkingList()
 end
 
 -- called from template's header button <OnClick> handler
 function ERC:HeaderOnClick()
     local item = ERC.workingList[self:GetID()]
     if not item then return end
-    ERC:DPrint("Header " .. self:GetID() .. " Clicked [" .. item.truename .. "]")
 
-    -- toggle whether header expanded or not (keyed by rank index, since rank names can duplicate)
+    -- keyed by rank index, since rank names can duplicate
     ERC.workingHeadersOpen[item.rank] = not ERC.workingHeadersOpen[item.rank]
     ERC:UpdateWorkingList()
 end
 
 -- rankID is 1-based (matches workingList[i].rank == rankIndex + 1).
 -- Match by index, not name, since WoW guild ranks can have duplicate names.
-function allofrank(rankID)
-    C_GuildInfo.GuildRoster()
-    local numGuildMembers = GetNumGuildMembers()
-    local rmmap = {}
-    for z = 1, numGuildMembers do
+local function MembersOfRank(rankID)
+    local members = {}
+    for z = 1, (GetNumGuildMembers()) do
         local name, _, rankIndex, level = GetGuildRosterInfo(z)
         if rankID == rankIndex + 1 and level >= ERC.db.profile.fLVL then
-            rmmap[name] = false
+            tinsert(members, name)
         end
     end
-    return rmmap
+    return members
 end
 
 function ERC:HeaderOnInviteAll()
     local item = ERC.workingList[self:GetParent():GetParent():GetID()]
-    if not item or not item.header then return end
-    local rname = item.truename
-    ERC:DPrint("Header " .. rname .. " [Invite ALL] Clicked")
+    if not item or not item.header or IsRestricted() then return end
     local invited = {}
-    local info = C_Calendar.GetEventIndex()
-    local members = allofrank(item.rank)
-    local numInvites = C_Calendar.GetNumInvites()
-    for invidx = 1, numInvites do
-        local invite_info = C_Calendar.EventGetInvite(invidx)
-        tinsert(invited, invite_info.name)
+    for invidx = 1, C_Calendar.GetNumInvites() do
+        local info = C_Calendar.EventGetInvite(invidx)
+        if info and info.name then
+            invited[info.name] = true
+        end
     end
-    for k, v in pairs(members) do
-        if tContains(invited, Ambiguate(k, "guild")) or tContains(invited, k) then
-            ERC:DPrint("HeaderOnInviteAll() " .. k .. " is already invited")
-        else
-            ERC:DPrint("HeaderOnInviteAll() " .. k .. " inviting...")
-            ERC:SendMessage("ERC_INVITE", k)
-            --CalendarEventInvite(k)
+    for _, name in ipairs(MembersOfRank(item.rank)) do
+        if not invited[name] and not invited[Ambiguate(name, "guild")] then
+            ERC:SendMessage("ERC_INVITE", name)
         end
     end
 end
 
 function ERC:HeaderOnRemoveAll()
     local item = ERC.workingList[self:GetParent():GetParent():GetID()]
-    if not item or not item.header then return end
-    local rname = item.truename
-    ERC:DPrint("Header " .. rname .. " [Remove ALL] Clicked")
-    local info = C_Calendar.GetEventIndex()
-    local members = allofrank(item.rank)
-    local numInvites = C_Calendar.GetNumInvites()
-    for invidx = 1, numInvites do
-        local invite_info = C_Calendar.EventGetInvite(invidx)
-        ERC:DPrint("HeaderOnRemoveAll() Index:" .. invidx .. " name:" .. invite_info.name)
-        if not invite_info.inviteIsMine then
-            -- WoW's calendar gives same-realm names stripped ("Foo") and cross-realm
-            -- names full ("Foo-Realm"). Ambiguate(_, "guild") always strips, so for
-            -- cross-realm invites we'd miss the match without the full-name fallback.
-            for k, v in pairs(members) do
-                if Ambiguate(k, "guild") == invite_info.name or k == invite_info.name then
-                    ERC:DPrint("HeaderOnRemoveAll() " .. invite_info.name .. " scheduled for remove")
-                    ERC:SendMessage("ERC_UNINVITE", invite_info.name)
-                    break
-                end
-            end
+    if not item or not item.header or IsRestricted() then return end
+    for _, name in ipairs(MembersOfRank(item.rank)) do
+        if FindInvite(name) then
+            ERC:SendMessage("ERC_UNINVITE", name)
         end
     end
 end
@@ -497,77 +473,67 @@ end
 function ERC:DetailOnInvite()
     local item = ERC.workingList[self:GetParent():GetParent():GetID()]
     if not item or item.header then return end
-    ERC:DPrint("Detail " .. item.name .. " [Invite] Clicked")
     ERC:SendMessage("ERC_INVITE", item.name)
 end
 
 function ERC:DetailOnRemove()
     local item = ERC.workingList[self:GetParent():GetParent():GetID()]
     if not item or item.header then return end
-    ERC:DPrint("Detail " .. item.name .. " [Remove] Clicked")
     ERC:SendMessage("ERC_UNINVITE", item.name)
 end
 
 function ERC:UpdateWorkingList()
-    ERC:DPrint("UpdateWorkingList()")
-    wipe(self.workingList)
-    C_GuildInfo.GuildRoster()
-    --GuildRoster()
-    local rmmap = {}
-    local numGuildMembers, numOnline, numOnlineAndMobile = GetNumGuildMembers()
-    for z = 1, numGuildMembers do
-        local name, rank, rankIndex, level, class, zone, note, officernote, online, status, classFileName, achievementPoints, achievementRank, isMobile = GetGuildRosterInfo(z);
-
-        if rmmap[rankIndex + 1] == nil then
-            rmmap[rankIndex + 1] = {}
-        end
-        if level >= self.db.profile.fLVL then
-            tinsert(rmmap[rankIndex + 1], { name = name, rname = rank, shortname = Ambiguate(name, "guild"), color = GetClassColorObj(classFileName) })
-        end
-    end
-    for k, v in pairs(rmmap) do
-        local rname = GuildControlGetRankName(k)
-        local bigname = string.format("%s (%d)", rname, tablelength(v))
-        tinsert(self.workingList, { rank = k, truename = rname, name = bigname, header = true, invited = false })
-        if self.workingHeadersOpen[k] then
-            for i, g in ipairs(v) do
-                tinsert(self.workingList, { rank = k, idx = i, name = g.name, shortname = g.shortname, color = g.color, header = false, invited = false })
-            end
-        end
-    end
-    local numInvites = C_Calendar.GetNumInvites()
-    for invidx = 1, numInvites do
-        local invite_info = C_Calendar.EventGetInvite(invidx)
-        for k, v in pairs(self.workingList) do
-            if v.header == false and (v.name == invite_info.name or v.shortname == invite_info.name) then
-                self.workingList[k].invited = true
-            end
-        end
-    end
-    if not self.frame or not self.frame.scrollFrame then
+    if not self.frame or IsRestricted() then
         return
     end
-    Update()
+    self:DPrint("UpdateWorkingList()")
+    wipe(self.workingList)
+
+    local ranks, lastRank = {}, 0
+    for z = 1, (GetNumGuildMembers()) do
+        local name, _, rankIndex, level, _, _, _, _, _, _, classFileName = GetGuildRosterInfo(z)
+        local rank = rankIndex + 1
+        ranks[rank] = ranks[rank] or {}
+        lastRank = max(lastRank, rank)
+        if level >= self.db.profile.fLVL then
+            tinsert(ranks[rank], { name = name, shortname = Ambiguate(name, "guild"), color = GetClassColorObj(classFileName) })
+        end
+    end
+
+    local invited = {}
+    for invidx = 1, C_Calendar.GetNumInvites() do
+        local info = C_Calendar.EventGetInvite(invidx)
+        if info and info.name then
+            invited[info.name] = true
+        end
+    end
+
+    for rank = 1, lastRank do
+        local members = ranks[rank]
+        if members then
+            tinsert(self.workingList, { rank = rank, name = string.format("%s (%d)", GuildControlGetRankName(rank), #members), header = true })
+            if self.workingHeadersOpen[rank] then
+                for _, member in ipairs(members) do
+                    member.invited = invited[member.name] or invited[member.shortname]
+                    tinsert(self.workingList, member)
+                end
+            end
+        end
+    end
+    self:UpdateButtons()
 end
 
-function Update(...)
-    ERC:DPrint("Update(...)")
-    local self = self or ERC
-    if not self.frame then
-        return
-    end
+function ERC:UpdateButtons()
     local offset = HybridScrollFrame_GetOffset(self.frame.scrollFrame)
-    local buttons = self.frame.scrollFrame.buttons
-    for i = 1, #buttons do
+    for i, button in ipairs(self.frame.scrollFrame.buttons) do
         local index = i + offset
-        local button = buttons[i]
-        button:Hide()
-        if index <= tablelength(self.workingList) then
+        local item = self.workingList[index]
+        button:SetShown(item ~= nil)
+        if item then
             button:SetID(index)
-            local item = self.workingList[index]
+            button.ERCHeader:SetShown(item.header == true)
+            button.ERCDetail:SetShown(not item.header)
             if item.header then
-
-
                 button.ERCHeader.text:SetText(item.name)
                 button.ERCHeader.btn1:SetText("Invite All")
                 button.ERCHeader.btn2:SetText("Remove All")
@@ -576,24 +542,14 @@ function Update(...)
                 else
                     button.ERCHeader.expandIcon:SetTexCoord(0, 0.4375, 0, 0.4375) -- plus sign
                 end
-                button.ERCDetail:Hide()
-                button.ERCHeader:Show()
             else
                 button.ERCDetail.text:SetText(item.name)
                 button.ERCDetail.text:SetTextColor(item.color.r, item.color.g, item.color.b, item.color.a)
-                if item.invited == true then
-                    button.ERCDetail.btn1:Disable()
-                    button.ERCDetail.btn2:Enable()
-                else
-                    button.ERCDetail.btn1:Enable()
-                    button.ERCDetail.btn2:Disable()
-                end
                 button.ERCDetail.btn1:SetText("Invite")
                 button.ERCDetail.btn2:SetText("Remove")
-                button.ERCHeader:Hide()
-                button.ERCDetail:Show()
+                button.ERCDetail.btn1:SetEnabled(not item.invited)
+                button.ERCDetail.btn2:SetEnabled(item.invited == true)
             end
-            button:Show()
         end
     end
     HybridScrollFrame_Update(self.frame.scrollFrame, ERC.BUTTON_HEIGHT * #self.workingList, ERC.BUTTON_HEIGHT)
